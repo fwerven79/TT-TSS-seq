@@ -1,0 +1,166 @@
+```{r}
+#| label: library
+
+library(TSRexploreR)
+library(rtracklayer)
+library(GenomicFeatures)
+library(assertthat)
+library(stringr)
+library(dplyr)
+library(purrr)
+library(ggplot2)
+library(DESeq2)
+library(edgeR)
+library(patchwork)
+library(UpSetR)
+library(ChIPseeker)
+library(viridis)
+library(ggpointdensity) 
+```
+
+```{r}
+#| label: params
+
+threshold <- 3
+max_distance <- 25
+max_width <- 250
+upstream <- 500
+downstream <- 500
+```
+
+```{r}
+#| label: directory
+
+proj.dir <- "/path/to/project/"
+data.dir <- paste(proj.dir,"data/",sep='')
+
+res.dir <- paste(proj.dir,"results/",sep='')
+if(!file.exists(res.dir)) { dir.create(res.dir,recursive=TRUE) }
+```
+
+```{r}
+#| label: annotation
+
+seqinfo.mm10 <- Seqinfo(genome="mm10")
+gtf.file <- paste(data.dir,"Mus_musculus.GRCm38.89.gtf.gz",sep='')
+gtf.dat <- import(gtf.file)
+txdb <- makeTxDbFromGFF(gtf.file)
+txdb <- keepSeqlevels(txdb,value=c(as.character(1:19),"X","Y"),pruning.mode="coarse")
+seqlevelsStyle(txdb) <- "UCSC"
+tx <- transcripts(txdb, use.names=TRUE)
+seqinfo(tx) <- seqinfo.mm10[seqlevels(tx),]
+
+tx.ids <- unique(gtf.dat$transcript_id[gtf.dat$gene_id %in% gtf.dat$gene_id[gtf.dat$gene_biotype %in% "protein_coding"] & gtf.dat$transcript_biotype %in% "protein_coding"])
+tx.protein_coding <- tx[tx$tx_name %in% tx.ids,]
+```
+
+
+```{r}
+#| label: txdb_proteincoding
+
+gtf.gr <- import(paste(data.dir,"Mus_musculus.GRCm38.89.gtf.gz",sep=''))
+gtf.gr <- keepSeqlevels(gtf.gr,value=c(as.character(1:19),"X","Y"),pruning.mode="coarse")
+
+gtf.gr <- gtf.gr[gtf.gr$gene_id %in% gtf.gr$gene_id[gtf.gr$gene_biotype %in% "protein_coding" & gtf.gr$transcript_biotype %in% "protein_coding"],]
+gtf.gr <- gtf.gr[gtf.gr$transcript_id %in% gtf.gr$transcript_id[gtf.gr$gene_biotype %in% "protein_coding" & gtf.gr$transcript_biotype %in% "protein_coding"],]
+
+gtf.dat <- read.delim(paste(data.dir,"Mus_musculus.GRCm38.89.gtf.gz",sep=''),header=F,sep="\t",stringsAsFactors=F,skip=5)
+gtf.dat <- gtf.dat[gtf.dat[,1] %in% seqlevels(gtf.gr),]
+gtf.dat[,1] <- paste("chr",gtf.dat[,1],sep='')
+gtf.dat <- gtf.dat[sub("; .*","",sub(".*gene_id ","",gtf.dat[,9])) %in% gtf.gr$gene_id,]
+write.table(gtf.dat,file=paste(data.dir,"Mus_musculus.GRCm38.89.FILT.gtf",sep=''),col.names=F,row.names=F,sep="\t",quote=F)
+
+txdb <- makeTxDbFromGFF(paste(data.dir,"Mus_musculus.GRCm38.89.FILT.gtf",sep=''))
+```
+
+```{r}
+#| label: samples
+
+samples.df <- read.delim(paste(data.dir,"cage_samples_mm10.TPM.tsv",sep=''),header=T,sep="\t",stringsAsFactors=F)
+samples.df$bw <- paste(samples.df$sample_label,"_",samples.df$strand,".tpm.clean.bw",sep='')
+samples.df.fwd <- samples.df[samples.df$strand %in% "fwd",]
+samples.df.rev <- samples.df[samples.df$strand %in% "rev",]
+samples.df.rev <- samples.df.rev[match(samples.df.fwd$sample_label,samples.df.rev$sample_label),]
+
+samples.df <- data.frame(
+  sample_name = samples.df.fwd$sample_label, 
+  file_1 = paste(data.dir,samples.df.fwd$bw,sep=''),
+  file_2 = paste(data.dir,samples.df.rev$bw,sep=''),
+  type = sub("_TSS.*","_TSS",sub("CAGE.*","CAGE",samples.df.fwd$sample_label)),
+  dataset = sub("_R1|_R2","",samples.df.fwd$sample_label),
+  replicate = sub(".*R","R",samples.df.fwd$sample_label),
+  stringsAsFactors=FALSE)
+```
+
+
+```{r}
+#| label: import
+
+assembly <- paste(data.dir,"mm10.fa",sep='')
+
+tss <- tsr_explorer(sample_sheet=samples.df, genome_annotation=txdb, genome_assembly=assembly)
+exp <- tss_import(tss)
+exp <- format_counts(exp, data_type = "tss")
+exp <- annotate_features(exp, data_type = "tss", feature_type = "transcript", upstream = upstream, downstream = downstream)
+```
+
+```{r}
+#| label: process
+
+exp <- normalize_counts(exp, data_type = "tss", method = "CPM", threshold=threshold)
+exp <- tss_clustering(exp, threshold=threshold, n_samples=1, max_distance = max_distance, max_width = max_width)
+exp <- associate_with_tsr(exp)
+exp <- annotate_features(exp, data_type = "tsr", feature_type = "transcript", upstream = upstream, downstream = downstream)
+exp <- mark_dominant(exp, data_type = "tss") 
+exp <- tsr_metrics(exp)
+```
+
+
+```{r}
+#| label: genomic_distribution_tss
+
+p1 <- plot_genomic_distribution(exp, data_type = "tss", threshold=threshold) +
+  scale_fill_viridis_d(direction = -1, name = "Annotation") +
+  theme(text = element_text(color = "black"))
+pdf(file=paste(res.dir,"TSS_genomic_distribution.pdf",sep=''))
+  print(p1)
+dev.off()
+```
+
+
+```{r}
+#| label: consensus_tsr
+
+tsr_list.gr <- exp@experiment$TSRs
+tsr.gr <- GenomicRanges::reduce(unlist(GRangesList(tsr_list.gr)))
+binary.overlaps <- sapply(tsr_list.gr,function(x){tsr.gr %over% x})
+colnames(binary.overlaps) <- names(tsr_list.gr)
+elementMetadata(tsr.gr) <- cbind(elementMetadata(tsr.gr),binary.overlaps)
+```
+
+
+```{r}
+#| label: upset_tsr
+
+upset.list <- list()
+upset.mat <- as.matrix(elementMetadata(tsr.gr))
+for (n in 1:ncol(upset.mat)) {
+  upset.list[[colnames(upset.mat)[n]]] <- which(upset.mat[,n])
+}
+upset.list <- upset.list[order(names(upset.list))]
+
+p1 <- upset(
+  fromList(upset.list),
+  set_size.show      = TRUE,
+  nsets              = length(upset.list),
+  sets               = rev(names(upset.list)),
+  keep.order         = TRUE,
+  set_size.scale_max = 1.2*max(sapply(upset.list,length)),
+  order.by           = "freq",
+  show.numbers       = "yes",
+  text.scale         = 0.8)
+pdf(file=paste(res.dir,"upset_plot.canonical_TSRs.pdf",sep=''),width=10)
+  print(p1)
+dev.off()
+export(tsr.gr,con=paste(res.dir,"upset_plot.canonical_TSRs.bed",sep=''),format="BED")
+```
